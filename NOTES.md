@@ -1,0 +1,83 @@
+# SemGit Notes
+
+## Phase 1: Core
+
+- Repository metadata lives in `.semgit/`; the `HEAD` file points to the
+  initial `main` branch reference.
+- Blobs, trees, and commits use SHA-256 IDs computed over a type/length header
+  and payload, then are stored with zlib compression.
+- The JSON index maps repository-relative file paths to blob IDs and modes.
+- `add` stages regular files and tracked deletions. `status` compares the
+  index, current commit tree, and working files. `log` follows parent commits.
+- `.semgitignore` controls discovery of untracked files during `add` and
+  `status`. Already tracked files remain visible regardless of ignore rules.
+- File content is hashed and compressed on disk; object IDs are deterministic
+  for equal type and content. Commit timestamps are metadata and therefore
+  distinct commits may have different IDs.
+- `add` and status walk the selected working-tree paths (O(number of files and
+  bytes read)); index lookup is hash-map based. Tree creation and log traversal
+  are O(number of staged entries) and O(number of commits), respectively.
+
+## Phase 2: History
+
+- Branches and lightweight tags are files under `.semgit/refs/heads/` and
+  `.semgit/refs/tags/`; `HEAD` either points to a branch or stores a detached
+  commit ID.
+- `switch` and branch-style `checkout` require staged and tracked working-tree
+  changes to be clean. They preserve unrelated untracked files and block an
+  update that would overwrite one. Commit/tag checkout detaches `HEAD`.
+- Reset defaults to `mixed`; `soft` moves only the current ref, `mixed` also
+  restores the index, and `hard` also updates tracked working files and removes
+  staged additions while protecting unrelated untracked files.
+- Commits continue to use their existing `parent` field. DAG traversal also
+  accepts a `parents` array, so it can find ancestors in merge commits created
+  by a later phase.
+- Branch/tag lookup and ref listing are proportional to the reference paths;
+  switching/checkout/reset walk the affected files and bytes. `merge-base`
+  traverses each reachable commit and parent edge in O(commits + edges), then
+  ranks common ancestors by distance from both inputs.
+
+## Phase 3: Diff and merge
+
+- `src/diff.js` implements Myers' shortest edit script over preserved text
+  lines. The diff CLI compares either the index to the working tree or the
+  current commit to the index.
+- `src/merge.js` converts edit scripts into base-relative hunks. Disjoint
+  changes are combined; overlapping changes are written with explicit
+  `<<<<<<<`, `=======`, and `>>>>>>>` markers. Identical edits are deduplicated.
+- A fast-forward updates the current ref and index after checking overwrite
+  safety. A clean three-way merge creates a commit with both parent IDs.
+  Conflicts are recorded in `.semgit/MERGE_STATE`; users resolve, stage, then
+  commit. Unresolved markers block the merge commit. `merge --abort` restores
+  the original committed tree and index.
+- A binary file changed on both sides is rejected before the worktree is
+  updated; SemGit does not attempt to decode or combine binary data.
+- Myers diff runs in O((N + M)D) time for N/M input lines and edit distance D;
+  its trace uses O(D²) space. Three-way hunk matching currently checks pairs
+  of edits (O(H²) for H hunks), then renders the combined lines. Repository
+  tree updates are proportional to affected files and bytes.
+
+Phase 3 does not implement semantic JavaScript merge, benchmark proof, or
+stretch features.
+
+## Phase 4: Semantic JavaScript merge
+
+- `src/semantic-merge.js` parses JavaScript with `@babel/parser` 7.x and
+  identifies named top-level function/class declarations, function-valued
+  variables, and imports by module source.
+- Independent declaration edits are selected by stable name, not line
+  position. Statement order is reconciled separately, so a moved function can
+  retain its new position while another branch's edit to a different function
+  is applied.
+- Imports from the same source merge by imported binding. Conflicting binding
+  edits, ambiguous source replacements, modified non-function statements,
+  parse errors, and unsupported constructs return to the tested line merge.
+  Comments inside declarations travel with those declarations; comments in
+  ambiguous top-level gaps trigger the fallback rather than being dropped.
+- The merged JavaScript is parsed again before semantic output is accepted.
+  Binary files still fail explicitly when both branches change them.
+- Parsing is O(source bytes). Reconciliation and ordering currently take
+  O(U² + I²) in the worst case for U top-level units and I import specifiers;
+  this favors conservative, easy-to-audit merging over a more complex planner.
+
+Phase 4 does not implement benchmark proof or stretch features.
