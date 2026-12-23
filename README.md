@@ -60,11 +60,26 @@ If the syntax or edits are ambiguous, it falls back to the line-based merge.
 The parser dependency is `@babel/parser` 7.x, compatible with the project's
 Node.js 18 minimum.
 
+## Benchmark
+
+Run `npm run benchmark` to compare SemGit and Git across 32 deterministic
+temporary-repository cases. The benchmark's expected outcomes are defined by
+the case fixtures; Git is a comparison point, not the sole oracle, because
+line-based Git is expected to conflict on some independent same-line
+JavaScript edits.
+
+Latest run: SemGit matched all 32 fixture expectations: 24 clean merges, 8
+conflicts, 0 false merges, and 0 avoidable conflicts. Git produced 8 clean
+merges and 24 conflicts; 16 of those conflicts were on fixtures expected to
+merge cleanly at the semantic level. The runner prints those differing cases
+individually. These results describe only this fixed case set, not general
+merge accuracy.
+
 ## Current scope
 
 The project has completed Phases 1–4 (core, local history, line-based
-diff/merge, and conservative semantic JavaScript merge). Benchmark proof and
-stretch features are not implemented yet.
+diff/merge, conservative semantic JavaScript merge, and a 32-case benchmark).
+Stretch features are not implemented yet.
 
 ## Tests
 

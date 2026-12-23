@@ -7,7 +7,8 @@
     "semgit": "bin/semgit.js"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "benchmark": "node benchmark/merge-benchmark.js"
   },
   "engines": {
     "node": ">=18"

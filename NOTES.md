@@ -80,4 +80,22 @@ stretch features.
   O(U² + I²) in the worst case for U top-level units and I import specifiers;
   this favors conservative, easy-to-audit merging over a more complex planner.
 
-Phase 4 does not implement benchmark proof or stretch features.
+## Phase 5: Benchmark proof
+
+- `benchmark/merge-benchmark.js` constructs paired temporary repositories for
+  SemGit and real Git and runs 32 deterministic divergent-branch merges:
+  8 disjoint text-line edits, 8 independent same-line function edits, 8
+  same-function conflicts, and 8 independent import-specifier edits.
+- Expected clean outputs/conflicts are fixed by the fixtures. Git's result is
+  reported for comparison, not treated as the only oracle: a line-based Git
+  conflict can be a valid conservative result when the semantic fixture is
+  independently mergeable.
+- Latest measured run: SemGit matched 32/32 fixture outcomes (24 clean, 8
+  conflicts, 0 false merges, 0 avoidable conflicts). Git produced 8 clean
+  merges and 24 conflicts; 16 conflicts were on fixture cases expected to
+  merge cleanly semantically. The runner names each differing case.
+- Run `npm run benchmark` to reproduce the measurements. Each repository is
+  created under a unique project-local temporary directory and removed after
+  the case.
+
+Phase 5 does not implement stretch features.
