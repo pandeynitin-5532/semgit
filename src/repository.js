@@ -11,6 +11,7 @@ const { semanticMerge } = require('./semantic-merge');
 const METADATA_DIR = '.semgit';
 const INDEX_FILE = 'index';
 const MERGE_STATE_FILE = 'MERGE_STATE';
+const CHERRY_PICK_STATE_FILE = 'CHERRY_PICK_STATE';
 
 function repositoryPath(root) {
   return path.join(path.resolve(root), METADATA_DIR);
@@ -93,6 +94,43 @@ function readMergeState(repoPath) {
 
 function writeMergeState(repoPath, state) {
   fs.writeFileSync(mergeStatePath(repoPath), `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+}
+
+function cherryPickStatePath(repoPath) {
+  return path.join(repoPath, CHERRY_PICK_STATE_FILE);
+}
+
+function readCherryPickState(repoPath) {
+  const filePath = cherryPickStatePath(repoPath);
+  return fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, 'utf8')) : null;
+}
+
+function writeCherryPickState(repoPath, state) {
+  fs.writeFileSync(cherryPickStatePath(repoPath), `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+}
+
+function updatePendingConflicts(root, repoPath, selected) {
+  const absoluteRoot = path.resolve(root);
+  const pending = [
+    { state: readMergeState(repoPath), write: writeMergeState },
+    { state: readCherryPickState(repoPath), write: writeCherryPickState },
+  ];
+  for (const operation of pending) {
+    if (!operation.state || !operation.state.conflicts.length) {
+      continue;
+    }
+    operation.state.conflicts = operation.state.conflicts.filter((filePath) => {
+      if (!selected.has(filePath)) {
+        return true;
+      }
+      const absolute = path.join(absoluteRoot, filePath);
+      if (!fs.existsSync(absolute)) {
+        return false;
+      }
+      return containsConflictMarkers(fs.readFileSync(absolute, 'utf8'));
+    });
+    operation.write(repoPath, operation.state);
+  }
 }
 
 function containsConflictMarkers(content) {
@@ -302,20 +340,7 @@ function add(root, requestedPaths = ['.']) {
     });
   }
   saveIndex(repoPath, index);
-  const mergeState = readMergeState(repoPath);
-  if (mergeState && mergeState.conflicts.length) {
-    mergeState.conflicts = mergeState.conflicts.filter((filePath) => {
-      if (!selected.has(filePath)) {
-        return true;
-      }
-      const absolute = path.join(absoluteRoot, filePath);
-      if (!fs.existsSync(absolute)) {
-        return false;
-      }
-      return containsConflictMarkers(fs.readFileSync(absolute, 'utf8'));
-    });
-    writeMergeState(repoPath, mergeState);
-  }
+  updatePendingConflicts(absoluteRoot, repoPath, selected);
   return selected.size;
 }
 
@@ -363,21 +388,29 @@ function commit(root, message) {
   const index = loadIndex(repoPath);
   const previous = currentHead(repoPath);
   const mergeState = readMergeState(repoPath);
-  if (mergeState) {
-    if (previous !== mergeState.ours) {
-      throw new Error('Merge state does not match HEAD; use "semgit merge --abort"');
+  const cherryState = readCherryPickState(repoPath);
+  if (mergeState && cherryState) {
+    throw new Error('Repository has conflicting merge operation state');
+  }
+  const pendingState = mergeState || cherryState;
+  if (pendingState) {
+    const expectedHead = mergeState ? mergeState.ours : cherryState.originalHead;
+    if (previous !== expectedHead) {
+      throw new Error(mergeState
+        ? 'Merge state does not match HEAD; use "semgit merge --abort"'
+        : 'Cherry-pick state does not match HEAD; use "semgit cherry-pick --abort"');
     }
-    if (mergeState.conflicts.length) {
-      throw new Error(`Unresolved merge conflicts: ${mergeState.conflicts.join(', ')}`);
+    if (pendingState.conflicts.length) {
+      throw new Error(`Unresolved merge conflicts: ${pendingState.conflicts.join(', ')}`);
     }
     if (status(root).unstaged.length) {
-      throw new Error('Stage all merge resolutions before committing');
+      throw new Error('Stage all operation resolutions before committing');
     }
   }
   const before = headFiles(repoPath);
   const unchanged = index.size === before.size
     && [...index].every(([filePath, file]) => before.get(filePath)?.hash === file.hash);
-  if (unchanged && !mergeState) {
+  if (unchanged && !pendingState) {
     throw new Error('Nothing to commit');
   }
   const tree = createTree(repoPath, index);
@@ -405,8 +438,12 @@ function commit(root, message) {
   } else {
     fs.writeFileSync(path.join(repoPath, 'HEAD'), `${hash}\n`, 'utf8');
   }
-  if (mergeState) {
-    fs.unlinkSync(mergeStatePath(repoPath));
+  if (pendingState) {
+    if (mergeState) {
+      fs.unlinkSync(mergeStatePath(repoPath));
+    } else {
+      fs.unlinkSync(cherryPickStatePath(repoPath));
+    }
   }
   return hash;
 }
@@ -462,8 +499,11 @@ function status(root) {
   untracked.sort();
   const result = { staged, unstaged, untracked };
   const mergeState = readMergeState(repoPath);
-  if (mergeState) {
-    result.conflicts = mergeState.conflicts.slice().sort();
+  const cherryState = readCherryPickState(repoPath);
+  if (mergeState || cherryState) {
+    const pending = mergeState || cherryState;
+    result.conflicts = pending.conflicts.slice().sort();
+    result.operation = mergeState ? 'merge' : 'cherry-pick';
   }
   return result;
 }
@@ -482,6 +522,170 @@ function log(root) {
     hash = commitParents(data)[0] || null;
   }
   return commits;
+}
+
+function commitGraph(root) {
+  const repoPath = requireRepository(root);
+  const refsByHash = new Map();
+  const roots = [];
+  for (const reference of branch(root)) {
+    if (reference.hash) {
+      roots.push(reference.hash);
+      if (!refsByHash.has(reference.hash)) {
+        refsByHash.set(reference.hash, []);
+      }
+      refsByHash.get(reference.hash).push(`branch: ${reference.name}`);
+    }
+  }
+  for (const reference of tag(root)) {
+    roots.push(reference.hash);
+    if (!refsByHash.has(reference.hash)) {
+      refsByHash.set(reference.hash, []);
+    }
+    refsByHash.get(reference.hash).push(`tag: ${reference.name}`);
+  }
+  const head = fs.readFileSync(path.join(repoPath, 'HEAD'), 'utf8').trim();
+  if (!head.startsWith('ref: ') && head) {
+    roots.push(head);
+    if (!refsByHash.has(head)) {
+      refsByHash.set(head, []);
+    }
+    refsByHash.get(head).push('HEAD');
+  }
+
+  const nodes = new Map();
+  const visited = new Set();
+  const queue = roots.slice();
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    const hash = queue[cursor];
+    if (visited.has(hash)) {
+      continue;
+    }
+    visited.add(hash);
+    const data = readCommit(repoPath, hash);
+    const parents = commitParents(data);
+    nodes.set(hash, {
+      hash,
+      parents,
+      refs: refsByHash.get(hash) || [],
+      author: data.author,
+      timestamp: data.timestamp,
+      message: data.message,
+    });
+    queue.push(...parents);
+  }
+  const childCounts = new Map([...nodes.keys()].map((hash) => [hash, 0]));
+  for (const node of nodes.values()) {
+    for (const parent of node.parents) {
+      childCounts.set(parent, childCounts.get(parent) + 1);
+    }
+  }
+  const compareCommits = (left, right) => (
+    right.timestamp.localeCompare(left.timestamp) || left.hash.localeCompare(right.hash)
+  );
+  const ready = [...nodes.values()]
+    .filter((node) => childCounts.get(node.hash) === 0)
+    .sort(compareCommits);
+  const ordered = [];
+  for (let cursor = 0; cursor < ready.length; cursor += 1) {
+    const node = ready[cursor];
+    ordered.push(node);
+    for (const parent of node.parents) {
+      childCounts.set(parent, childCounts.get(parent) - 1);
+      if (childCounts.get(parent) === 0) {
+        ready.push(nodes.get(parent));
+      }
+    }
+  }
+  return ordered;
+}
+
+function blame(root, requestedPath) {
+  const absoluteRoot = path.resolve(root);
+  const repoPath = requireRepository(absoluteRoot);
+  const filePath = toRepositoryRelative(
+    absoluteRoot,
+    path.resolve(absoluteRoot, requestedPath),
+  );
+  if (!filePath) {
+    throw new Error('Blame requires a file path');
+  }
+  const headHash = currentHead(repoPath);
+  if (!headHash) {
+    throw new Error('Cannot blame before the current branch has a commit');
+  }
+  const headEntry = treeFiles(repoPath, headHash).get(filePath);
+  if (!headEntry) {
+    throw new Error(`File not found in current commit: ${filePath}`);
+  }
+  const headContent = objectContent(repoPath, headEntry);
+  const headText = headContent.toString('utf8');
+  if (headContent.includes(0) || !Buffer.from(headText, 'utf8').equals(headContent)) {
+    throw new Error(`Cannot blame binary file: ${filePath}`);
+  }
+  const headLines = splitLines(headText);
+  const origins = Array(headLines.length).fill(null);
+  let pending = headLines.map((_, index) => [index]);
+  let hash = headHash;
+  const commitData = new Map();
+
+  while (hash) {
+    const data = readCommit(repoPath, hash);
+    commitData.set(hash, data);
+    const childEntry = treeFiles(repoPath, hash).get(filePath);
+    const childContent = objectContent(repoPath, childEntry);
+    const childText = childContent.toString('utf8');
+    if (childContent.includes(0) || !Buffer.from(childText, 'utf8').equals(childContent)) {
+      throw new Error(`Cannot blame binary file history: ${filePath}`);
+    }
+    const childLines = splitLines(childText);
+    if (pending.length !== childLines.length) {
+      throw new Error(`Inconsistent file history while blaming ${filePath}`);
+    }
+
+    const parentHash = commitParents(data)[0] || null;
+    const parentEntry = parentHash ? treeFiles(repoPath, parentHash).get(filePath) : null;
+    const parentContent = objectContent(repoPath, parentEntry);
+    const parentText = parentContent.toString('utf8');
+    if (parentContent.includes(0) || !Buffer.from(parentText, 'utf8').equals(parentContent)) {
+      throw new Error(`Cannot blame binary file history: ${filePath}`);
+    }
+    const parentLines = splitLines(parentText);
+    const parentPending = Array.from({ length: parentLines.length }, () => []);
+    let parentIndex = 0;
+    let childIndex = 0;
+    for (const operation of myersDiff(parentLines, childLines)) {
+      if (operation.type === 'equal') {
+        parentPending[parentIndex] = pending[childIndex];
+        parentIndex += 1;
+        childIndex += 1;
+      } else if (operation.type === 'delete') {
+        parentIndex += 1;
+      } else {
+        for (const lineIndex of pending[childIndex]) {
+          origins[lineIndex] = hash;
+        }
+        childIndex += 1;
+      }
+    }
+    pending = parentPending;
+    hash = parentHash;
+  }
+
+  return headLines.map((line, index) => {
+    const origin = origins[index];
+    if (!origin || !commitData.has(origin)) {
+      throw new Error(`Could not attribute line ${index + 1} of ${filePath}`);
+    }
+    const metadata = commitData.get(origin);
+    return {
+      lineNumber: index + 1,
+      line,
+      hash: origin,
+      author: metadata.author,
+      timestamp: metadata.timestamp,
+    };
+  });
 }
 
 function objectContent(repoPath, entry) {
@@ -582,49 +786,10 @@ function currentBranch(repoPath) {
   return head.startsWith('ref: refs/heads/') ? head.slice('ref: refs/heads/'.length) : null;
 }
 
-function merge(root, targetName) {
-  const absoluteRoot = path.resolve(root);
-  const repoPath = requireRepository(absoluteRoot);
-  const oursHash = currentHead(repoPath);
-  if (!oursHash) {
-    throw new Error('Cannot merge before the current branch has a commit');
-  }
-  if (readMergeState(repoPath)) {
-    throw new Error('A merge is already in progress');
-  }
-  const workingStatus = status(absoluteRoot);
-  if (workingStatus.staged.length || workingStatus.unstaged.length) {
-    throw new Error('Commit or discard tracked changes before merging');
-  }
-  const theirsHash = resolveCommit(repoPath, targetName);
-  if (oursHash === theirsHash) {
-    return { type: 'up-to-date', hash: oursHash };
-  }
-
-  const baseHash = mergeBase(absoluteRoot, oursHash, theirsHash);
-  if (!baseHash) {
-    throw new Error('Cannot merge histories with no common ancestor');
-  }
-  if (baseHash === oursHash) {
-    const oursFiles = headFiles(repoPath);
-    const theirsFiles = treeFiles(repoPath, theirsHash);
-    updateWorktree(absoluteRoot, oursFiles, theirsFiles);
-    saveIndex(repoPath, theirsFiles);
-    updateHead(repoPath, theirsHash);
-    return { type: 'fast-forward', hash: theirsHash };
-  }
-  if (baseHash === theirsHash) {
-    return { type: 'up-to-date', hash: oursHash };
-  }
-
-  const baseFiles = treeFiles(repoPath, baseHash);
-  const oursFiles = headFiles(repoPath);
-  const theirsFiles = treeFiles(repoPath, theirsHash);
+function mergeTrees(repoPath, baseFiles, oursFiles, theirsFiles, oursLabel, theirsLabel) {
   const mergedFiles = new Map();
   const conflicts = [];
   const paths = new Set([...baseFiles.keys(), ...oursFiles.keys(), ...theirsFiles.keys()]);
-  const oursLabel = currentBranch(repoPath) || 'HEAD';
-  const theirsLabel = targetName;
 
   for (const filePath of [...paths].sort()) {
     const baseEntry = baseFiles.get(filePath);
@@ -676,6 +841,57 @@ function merge(root, targetName) {
       conflicts.push(filePath);
     }
   }
+  return { files: mergedFiles, conflicts };
+}
+
+function merge(root, targetName) {
+  const absoluteRoot = path.resolve(root);
+  const repoPath = requireRepository(absoluteRoot);
+  const oursHash = currentHead(repoPath);
+  if (!oursHash) {
+    throw new Error('Cannot merge before the current branch has a commit');
+  }
+  if (readMergeState(repoPath) || readCherryPickState(repoPath)) {
+    throw new Error('Another merge or cherry-pick is already in progress');
+  }
+  const workingStatus = status(absoluteRoot);
+  if (workingStatus.staged.length || workingStatus.unstaged.length) {
+    throw new Error('Commit or discard tracked changes before merging');
+  }
+  const theirsHash = resolveCommit(repoPath, targetName);
+  if (oursHash === theirsHash) {
+    return { type: 'up-to-date', hash: oursHash };
+  }
+
+  const baseHash = mergeBase(absoluteRoot, oursHash, theirsHash);
+  if (!baseHash) {
+    throw new Error('Cannot merge histories with no common ancestor');
+  }
+  if (baseHash === oursHash) {
+    const oursFiles = headFiles(repoPath);
+    const theirsFiles = treeFiles(repoPath, theirsHash);
+    updateWorktree(absoluteRoot, oursFiles, theirsFiles);
+    saveIndex(repoPath, theirsFiles);
+    updateHead(repoPath, theirsHash);
+    return { type: 'fast-forward', hash: theirsHash };
+  }
+  if (baseHash === theirsHash) {
+    return { type: 'up-to-date', hash: oursHash };
+  }
+
+  const baseFiles = treeFiles(repoPath, baseHash);
+  const oursFiles = headFiles(repoPath);
+  const theirsFiles = treeFiles(repoPath, theirsHash);
+  const oursLabel = currentBranch(repoPath) || 'HEAD';
+  const theirsLabel = targetName;
+  const { files: mergedFiles, conflicts } = mergeTrees(
+    repoPath,
+    baseFiles,
+    oursFiles,
+    theirsFiles,
+    oursLabel,
+    theirsLabel,
+  );
 
   updateWorktree(absoluteRoot, oursFiles, mergedFiles);
   saveIndex(repoPath, mergedFiles);
@@ -702,17 +918,94 @@ function abortMerge(root) {
   if (currentHead(repoPath) !== mergeState.ours) {
     throw new Error('HEAD changed during merge; refusing to abort');
   }
+  restoreCommitTree(absoluteRoot, repoPath, mergeState.ours);
+  fs.unlinkSync(mergeStatePath(repoPath));
+  return mergeState.ours;
+}
+
+function identicalTrees(left, right) {
+  return left.size === right.size
+    && [...left].every(([filePath, entry]) => {
+      const other = right.get(filePath);
+      return other && entry.hash === other.hash && entry.mode === other.mode;
+    });
+}
+
+function cherryPick(root, targetName) {
+  const absoluteRoot = path.resolve(root);
+  const repoPath = requireRepository(absoluteRoot);
+  const originalHead = currentHead(repoPath);
+  if (!originalHead) {
+    throw new Error('Cherry-pick requires a commit on the current branch');
+  }
+  if (readMergeState(repoPath) || readCherryPickState(repoPath)) {
+    throw new Error('Another merge or cherry-pick is already in progress');
+  }
+  const workingStatus = status(absoluteRoot);
+  if (workingStatus.staged.length || workingStatus.unstaged.length) {
+    throw new Error('Commit or discard tracked changes before cherry-picking');
+  }
+  const sourceHash = resolveCommit(repoPath, targetName);
+  const sourceCommit = readCommit(repoPath, sourceHash);
+  const parents = commitParents(sourceCommit);
+  if (parents.length > 1) {
+    throw new Error('Cherry-picking merge commits is unsupported');
+  }
+
+  const baseFiles = parents.length ? treeFiles(repoPath, parents[0]) : new Map();
+  const oursFiles = headFiles(repoPath);
+  const theirsFiles = treeFiles(repoPath, sourceHash);
+  const { files, conflicts } = mergeTrees(
+    repoPath,
+    baseFiles,
+    oursFiles,
+    theirsFiles,
+    currentBranch(repoPath) || 'HEAD',
+    `cherry-pick ${sourceHash.slice(0, 8)}`,
+  );
+  if (!conflicts.length && identicalTrees(oursFiles, files)) {
+    return { type: 'empty', source: sourceHash };
+  }
+
+  updateWorktree(absoluteRoot, oursFiles, files);
+  saveIndex(repoPath, files);
+  writeCherryPickState(repoPath, {
+    originalHead,
+    source: sourceHash,
+    conflicts,
+  });
+  if (conflicts.length) {
+    return { type: 'conflict', conflicts, source: sourceHash };
+  }
+  const hash = commit(absoluteRoot, sourceCommit.message);
+  return { type: 'cherry-picked', hash, source: sourceHash };
+}
+
+function restoreCommitTree(root, repoPath, hash) {
   const currentFiles = headFiles(repoPath);
   for (const [filePath, entry] of loadIndex(repoPath)) {
     if (!currentFiles.has(filePath)) {
       currentFiles.set(filePath, entry);
     }
   }
-  const originalFiles = treeFiles(repoPath, mergeState.ours);
-  updateWorktree(absoluteRoot, currentFiles, originalFiles);
+  const originalFiles = treeFiles(repoPath, hash);
+  updateWorktree(root, currentFiles, originalFiles);
   saveIndex(repoPath, originalFiles);
-  fs.unlinkSync(mergeStatePath(repoPath));
-  return mergeState.ours;
+}
+
+function abortCherryPick(root) {
+  const absoluteRoot = path.resolve(root);
+  const repoPath = requireRepository(absoluteRoot);
+  const cherryState = readCherryPickState(repoPath);
+  if (!cherryState) {
+    throw new Error('No cherry-pick is in progress');
+  }
+  if (currentHead(repoPath) !== cherryState.originalHead) {
+    throw new Error('HEAD changed during cherry-pick; refusing to abort');
+  }
+  restoreCommitTree(absoluteRoot, repoPath, cherryState.originalHead);
+  fs.unlinkSync(cherryPickStatePath(repoPath));
+  return cherryState.originalHead;
 }
 
 function branch(root, name) {
@@ -926,6 +1219,9 @@ function tag(root, name, target) {
 function reset(root, target, mode = 'mixed') {
   const absoluteRoot = path.resolve(root);
   const repoPath = requireRepository(absoluteRoot);
+  if (readMergeState(repoPath) || readCherryPickState(repoPath)) {
+    throw new Error('Abort the current merge or cherry-pick before resetting');
+  }
   if (!['soft', 'mixed', 'hard'].includes(mode)) {
     throw new Error(`Invalid reset mode: ${mode}`);
   }
@@ -992,11 +1288,15 @@ function mergeBase(root, leftTarget, rightTarget) {
 }
 
 module.exports = {
+  abortCherryPick,
   abortMerge,
   add,
+  blame,
   branch,
   checkout,
+  cherryPick,
   commit,
+  commitGraph,
   diff,
   init,
   log,

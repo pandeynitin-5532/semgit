@@ -27,6 +27,10 @@ node C:\path\to\SemGit\bin\semgit.js reset [--soft|--mixed|--hard] [commit|tag|b
 node C:\path\to\SemGit\bin\semgit.js merge-base <commit|branch|tag> <commit|branch|tag>
 node C:\path\to\SemGit\bin\semgit.js merge <branch|commit|tag>
 node C:\path\to\SemGit\bin\semgit.js merge --abort
+node C:\path\to\SemGit\bin\semgit.js cherry-pick <commit|branch|tag>
+node C:\path\to\SemGit\bin\semgit.js cherry-pick --abort
+node C:\path\to\SemGit\bin\semgit.js blame <file>
+node C:\path\to\SemGit\bin\semgit.js graph [port]
 ```
 
 The CLI can also be installed locally with `npm link` if desired. The
@@ -60,6 +64,23 @@ If the syntax or edits are ambiguous, it falls back to the line-based merge.
 The parser dependency is `@babel/parser` 7.x, compatible with the project's
 Node.js 18 minimum.
 
+`cherry-pick` applies a single-parent commit onto the current commit and writes
+a new single-parent commit. Merge commits are not supported. Conflicts can be
+resolved, staged, and committed as usual, or discarded with
+`cherry-pick --abort`; reset is blocked while a merge or cherry-pick is pending.
+An already-applied change is reported as empty without creating a commit.
+
+`blame` attributes the committed version of a text file line by line; it does
+not inspect uncommitted working-tree edits. Merge commits follow their first
+parent, and file renames are not detected. Binary file histories are rejected.
+Repeated identical lines can be inherently ambiguous, so attribution follows
+the line matching selected by Myers diff.
+
+`graph` starts a read-only HTTP commit graph bound to `127.0.0.1` (default
+port 4173; pass `0` to choose an available port). It includes commits reachable
+from branches, tags, and a detached `HEAD`, with links to all commit parents.
+Commit messages and reference labels are rendered as text rather than HTML.
+
 ## Benchmark
 
 Run `npm run benchmark` to compare SemGit and Git across 32 deterministic
@@ -77,9 +98,10 @@ merge accuracy.
 
 ## Current scope
 
-The project has completed Phases 1–4 (core, local history, line-based
-diff/merge, conservative semantic JavaScript merge, and a 32-case benchmark).
-Stretch features are not implemented yet.
+The project has completed Phases 1–6 for the selected stretch scope: cherry-pick,
+first-parent blame, and the local web commit graph. Other stretch features
+(stash, clone/push/pull, garbage collection, and AI conflict suggestions) are
+not implemented.
 
 ## Tests
 

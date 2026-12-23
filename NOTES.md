@@ -99,3 +99,44 @@ stretch features.
   the case.
 
 Phase 5 does not implement stretch features.
+
+## Phase 6: Selected local history tools
+
+- Cherry-pick reuses the same base-relative tree merger as branch merge, using
+  the source commit's first parent as the base and the current `HEAD` as ours.
+  A successful pick creates a new ordinary one-parent commit; merge commits are
+  rejected because a mainline parent-selection option is not implemented.
+  Conflicts are stored in `.semgit/CHERRY_PICK_STATE`, can be staged and
+  committed after resolution, and can be restored with `cherry-pick --abort`.
+  Pending operations block reset so their recovery state cannot be invalidated.
+- Tree comparison is O(F) across the union of paths, in addition to the
+  existing text/semantic merge work for changed files. Commit and tree writes
+  are proportional to the staged file set and bytes.
+- Blame reads the committed file at `HEAD`, then walks its first-parent chain.
+  At each commit it runs Myers diff between that version and its first parent
+  and assigns newly introduced lines to that commit. It ignores working-copy
+  edits, does not detect renames, rejects binary content in the file history,
+  and may make a best line-match choice for repeated identical lines. For C
+  commits and per-commit line counts N_i/M_i with edit distance D_i, time is
+  O(sum(tree reconstruction_i + (N_i + M_i)D_i)); the current implementation
+  reconstructs file maps while traversing history. Output and pending line
+  mappings use O(current file lines + C) additional memory.
+- `commitGraph` walks every commit reachable from branch, tag, or detached-HEAD
+  refs, preserving all parent edges and annotating ref labels. A topological
+  ordering puts children before parents. Traversal and ordering take O(V + E)
+  time plus sorting the initial heads; the graph data uses O(V + E) memory.
+  The viewer is a Node HTTP server bound by the CLI to `127.0.0.1`; its static
+  UI renders commit-controlled values with `textContent`, and its endpoint
+  returns JSON only.
+- Phase 6 tests cover clean and conflicting cherry-picks, resolution, abort,
+  empty picks, merge-commit rejection, dirty/untracked overwrite protection,
+  blame edits/additions/deletions/repeated lines/merge first-parent behavior,
+  binary/missing-file rejection, graph DAG refs, safe UI rendering, HTTP
+  errors, and the graph CLI startup.
+- Final validation: `npm test` passed 52/52 tests. `npm run benchmark` again
+  matched all 32 fixture expectations: 24 clean merges, 8 conflicts, no false
+  merges, and no avoidable conflicts. Real Git had 8 clean merges and 24
+  conflicts, including 16 conflicts on fixtures expected to merge semantically.
+
+The remaining stretch items—stash, local clone/push/pull, garbage collection,
+and optional AI conflict suggestions—are outside the selected Phase 6 scope.

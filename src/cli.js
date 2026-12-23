@@ -2,6 +2,7 @@
 
 const path = require('node:path');
 const repository = require('./repository');
+const { createGraphServer } = require('./graph');
 
 function formatStatus(result) {
   const lines = [];
@@ -30,9 +31,11 @@ function formatStatus(result) {
     }
   }
   if (result.conflicts) {
-    lines.push('Merge conflicts:');
+    lines.push(result.operation === 'cherry-pick' ? 'Cherry-pick conflicts:' : 'Merge conflicts:');
     if (result.conflicts.length === 0) {
-      lines.push('  (resolved; commit to finish merge)');
+      lines.push(result.operation === 'cherry-pick'
+        ? '  (resolved; commit to finish cherry-pick)'
+        : '  (resolved; commit to finish merge)');
     } else {
       for (const filePath of result.conflicts) {
         lines.push(`  ${filePath}`);
@@ -208,8 +211,59 @@ function run(args, cwd = process.cwd()) {
       }
       break;
     }
+    case 'cherry-pick': {
+      if (rest.length === 1 && rest[0] === '--abort') {
+        repository.abortCherryPick(cwd);
+        process.stdout.write('Cherry-pick aborted\n');
+        break;
+      }
+      if (rest.length !== 1) {
+        throw new Error('Usage: semgit cherry-pick <commit|branch|tag> | semgit cherry-pick --abort');
+      }
+      const result = repository.cherryPick(cwd, rest[0]);
+      if (result.type === 'conflict') {
+        process.stdout.write(`Cherry-pick has conflicts in: ${result.conflicts.join(', ')}\n`);
+        process.stdout.write('Resolve each file, stage it with "semgit add", then commit.\n');
+      } else if (result.type === 'empty') {
+        process.stdout.write(`Cherry-pick ${result.source} is empty; no commit created\n`);
+      } else {
+        process.stdout.write(`Cherry-picked as ${result.hash}\n`);
+      }
+      break;
+    }
+    case 'blame': {
+      if (rest.length !== 1) {
+        throw new Error('Usage: semgit blame <file>');
+      }
+      for (const line of repository.blame(cwd, rest[0])) {
+        const number = String(line.lineNumber).padStart(4);
+        const date = line.timestamp.slice(0, 10);
+        const content = line.line.endsWith('\n') ? line.line : `${line.line}\n`;
+        process.stdout.write(`${line.hash.slice(0, 8)} ${number} (${line.author} ${date}) ${content}`);
+      }
+      break;
+    }
+    case 'graph': {
+      if (rest.length > 1) {
+        throw new Error('Usage: semgit graph [port]');
+      }
+      const port = rest.length ? Number(rest[0]) : 4173;
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        throw new Error('Graph port must be an integer from 0 to 65535');
+      }
+      const server = createGraphServer(cwd);
+      server.once('error', (error) => {
+        process.stderr.write(`semgit: graph server: ${error.message}\n`);
+        process.exitCode = 1;
+      });
+      server.listen(port, '127.0.0.1', () => {
+        const address = server.address();
+        process.stdout.write(`SemGit graph: http://127.0.0.1:${address.port}/\n`);
+      });
+      break;
+    }
     default:
-      throw new Error('Usage: semgit <init|add|commit|status|log|diff|branch|switch|checkout|tag|reset|merge-base|merge> [arguments]');
+      throw new Error('Usage: semgit <init|add|commit|status|log|diff|branch|switch|checkout|tag|reset|merge-base|merge|cherry-pick|blame|graph> [arguments]');
   }
 }
 
